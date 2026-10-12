@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: cisa-prep-api
+    runtime: python
+    region: oregon
+    plan: free
+    rootDir: exam_app/backend
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: gunicorn -k uvicorn.workers.UvicornWorker main:app --bind 0.0.0.0:$PORT --workers 2 --timeout 60
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        sync: false   # paste your Neon connection string in Render dashboard
+      - key: CORS_ORIGINS
+        sync: false   # e.g. https://your-app.vercel.app
+      - key: PYTHON_VERSION
+        value: 3.11.9
