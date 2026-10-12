@@ -62,7 +62,7 @@ Keep this URL — you'll paste it into Vercel next.
 
 1. Go to <https://vercel.com> → sign in with GitHub.
 2. **Add New…** → **Project** → import the same repo.
-3. **Root Directory**: `exam_app/frontend`. Vercel will auto-detect Vite.
+3. **Root Directory**: `frontend`. Vercel will auto-detect Vite.
 4. **Environment Variables**: add
    - `VITE_API_URL` = your Render URL from step 2 (e.g. `https://cisa-prep-api.onrender.com`), **no trailing slash**.
 5. Click **Deploy**. ~2 minutes.
