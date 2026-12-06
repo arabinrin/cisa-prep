@@ -1,11 +1,13 @@
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom';
-import { ShieldCheck, BookOpen, Clock, Home as HomeIcon, LogOut } from 'lucide-react';
+import { ShieldCheck, BookOpen, Clock, Home as HomeIcon, LogOut, Library } from 'lucide-react';
 import { AuthProvider, useAuth } from './auth';
 import Home from './pages/Home';
 import Study from './pages/Study';
 import Mock from './pages/Mock';
 import MockResults from './pages/MockResults';
 import Login from './pages/Login';
+import Materials from './pages/Materials';
+import { getMaterial } from './api';
 
 function RequireAuth({ children }: { children: JSX.Element }) {
   const { user, loading } = useAuth();
@@ -19,6 +21,14 @@ function RequireAuth({ children }: { children: JSX.Element }) {
   }
   if (!user) {
     return <Navigate to="/login" state={{ from: loc.pathname }} replace />;
+  }
+  return children;
+}
+
+function RequireMaterial({ children }: { children: JSX.Element }) {
+  const loc = useLocation();
+  if (!getMaterial() && loc.pathname !== '/materials') {
+    return <Navigate to="/materials" replace />;
   }
   return children;
 }
@@ -50,6 +60,10 @@ function Topbar() {
           <NavLink to="/mock" className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}>
             <Clock size={16} />
             <span>Mock Exam</span>
+          </NavLink>
+          <NavLink to="/materials" className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}>
+            <Library size={16} />
+            <span>Materials</span>
           </NavLink>
           <span className="nav-link" style={{ opacity: 0.75 }}>
             {user.username}
@@ -106,10 +120,11 @@ export default function App() {
         <main>
           <Routes>
             <Route path="/login" element={<Login />} />
-            <Route path="/" element={<RequireAuth><Home /></RequireAuth>} />
-            <Route path="/study" element={<RequireAuth><Study /></RequireAuth>} />
-            <Route path="/study/:pool" element={<RequireAuth><Study /></RequireAuth>} />
-            <Route path="/mock" element={<RequireAuth><Mock /></RequireAuth>} />
+            <Route path="/materials" element={<RequireAuth><Materials /></RequireAuth>} />
+            <Route path="/" element={<RequireAuth><RequireMaterial><Home /></RequireMaterial></RequireAuth>} />
+            <Route path="/study" element={<RequireAuth><RequireMaterial><Study /></RequireMaterial></RequireAuth>} />
+            <Route path="/study/:pool" element={<RequireAuth><RequireMaterial><Study /></RequireMaterial></RequireAuth>} />
+            <Route path="/mock" element={<RequireAuth><RequireMaterial><Mock /></RequireMaterial></RequireAuth>} />
             <Route path="/mock/results" element={<RequireAuth><MockResults /></RequireAuth>} />
           </Routes>
         </main>

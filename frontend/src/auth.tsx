@@ -1,5 +1,5 @@
 import { createContext, ReactNode, useContext, useEffect, useState } from 'react';
-import { api, getToken, setToken } from './api';
+import { api, getToken, setToken, setMaterial } from './api';
 
 interface User {
   id: number;
@@ -57,6 +57,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       /* ignore */
     }
     setToken(null);
+    setMaterial(null);
     setUser(null);
   }
 

@@ -14,7 +14,7 @@ import {
   HelpCircle,
   CheckCircle2,
 } from 'lucide-react';
-import { api, MockExam } from '../api';
+import { api, MockExam, getMaterial } from '../api';
 
 function formatTimer(totalSec: number) {
   const h = Math.floor(totalSec / 3600);
@@ -58,7 +58,7 @@ export default function Mock() {
   async function startExam() {
     setStarting(true);
     try {
-      const e = await api.startMock(100);
+      const e = await api.startMock(100, getMaterial() || undefined);
       setExam(e);
       setIdx(0);
       setAnswers({});

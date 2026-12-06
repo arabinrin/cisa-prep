@@ -19,6 +19,23 @@ export interface PoolInfo {
   count: number;
 }
 
+export interface MaterialInfo {
+  key: string;
+  label: string;
+  count: number;
+  pools: string[];
+}
+
+const MATERIAL_KEY = 'cisa_material';
+
+export function getMaterial(): string | null {
+  return localStorage.getItem(MATERIAL_KEY);
+}
+export function setMaterial(m: string | null) {
+  if (m) localStorage.setItem(MATERIAL_KEY, m);
+  else localStorage.removeItem(MATERIAL_KEY);
+}
+
 export interface MockExam {
   id: string;
   duration_seconds: number;
@@ -114,8 +131,17 @@ async function j<T>(url: string, init: RequestInit = {}): Promise<T> {
 }
 
 const POOL_KEY_ALL = '__ALL__';
-export function poolKey(pool?: string) {
-  return pool || POOL_KEY_ALL;
+export function poolKey(material?: string, pool?: string) {
+  const m = material || 'default';
+  const p = pool || POOL_KEY_ALL;
+  return `${m}/${p}`;
+}
+
+function qs(params: Record<string, string | undefined>) {
+  const parts = Object.entries(params)
+    .filter(([, v]) => v != null && v !== '')
+    .map(([k, v]) => `${k}=${encodeURIComponent(v as string)}`);
+  return parts.length ? `?${parts.join('&')}` : '';
 }
 
 export const api = {
@@ -133,27 +159,38 @@ export const api = {
   logout: () => j<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   me: () => j<{ id: number; username: string }>('/api/auth/me'),
 
+  // materials
+  materials: () => j<{ materials: MaterialInfo[] }>('/api/materials'),
+
   // questions
-  pools: () => j<{ pools: PoolInfo[]; total: number }>('/api/pools'),
-  questions: (pool?: string) =>
+  pools: (material?: string) =>
+    j<{ pools: PoolInfo[]; total: number }>('/api/pools' + qs({ material })),
+  questions: (pool?: string, material?: string) =>
     j<{ questions: Question[]; count: number }>(
-      '/api/questions' + (pool ? `?pool=${encodeURIComponent(pool)}` : '')
+      '/api/questions' + qs({ pool, material })
     ),
   reveal: (id: number) => j<AnswerReveal>(`/api/questions/${id}/answer`),
 
   // progress
-  getProgress: (pool?: string) =>
-    j<Progress>(`/api/progress/${encodeURIComponent(poolKey(pool))}`),
-  saveProgress: (pool: string | undefined, payload: Omit<Progress, 'pool_key' | 'updated_at'>) =>
-    j<{ ok: boolean }>(`/api/progress/${encodeURIComponent(poolKey(pool))}`, {
+  getProgress: (material?: string, pool?: string) =>
+    j<Progress>(`/api/progress/${encodeURIComponent(poolKey(material, pool))}`),
+  saveProgress: (
+    material: string | undefined,
+    pool: string | undefined,
+    payload: Omit<Progress, 'pool_key' | 'updated_at'>
+  ) =>
+    j<{ ok: boolean }>(`/api/progress/${encodeURIComponent(poolKey(material, pool))}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
   progressSummary: () => j<{ items: ProgressSummaryItem[] }>('/api/progress'),
 
   // mock
-  startMock: (count = 100) =>
-    j<MockExam>(`/api/mock/start?count=${count}`, { method: 'POST' }),
+  startMock: (count = 100, material?: string, pool?: string) =>
+    j<MockExam>(
+      '/api/mock/start' + qs({ count: String(count), material, pool }),
+      { method: 'POST' }
+    ),
   grade: (answers: Record<number, string>, timeSpent?: number) =>
     j<GradeResult>('/api/mock/grade', {
       method: 'POST',

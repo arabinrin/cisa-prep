@@ -19,15 +19,38 @@ from sqlalchemy.exc import IntegrityError
 from db import IS_POSTGRES, engine, init_db, mock_history, sessions, study_progress, users
 
 APP_DIR = Path(__file__).parent
-QUESTIONS_PATH = APP_DIR / "questions.json"
 
 MOCK_DURATION_SECONDS = 240 * 60
 MOCK_QUESTION_COUNT = 100
 PBKDF2_ITERATIONS = 200_000
 
-with open(QUESTIONS_PATH, encoding="utf-8") as f:
-    QUESTIONS = json.load(f)
-POOLS = sorted({q["pool"] for q in QUESTIONS})
+# Study materials — each has its own JSON question bank.
+MATERIALS = [
+    {"key": "dom", "label": "CISA Domain Review (2025)", "file": "questions.json"},
+    {"key": "qae", "label": "CISA Q&A Explanations (12th Ed)", "file": "questions_qae.json"},
+]
+
+QUESTIONS: list[dict] = []
+for mat in MATERIALS:
+    path = APP_DIR / mat["file"]
+    if not path.exists():
+        continue
+    with open(path, encoding="utf-8") as f:
+        src = json.load(f)
+    # Re-id to be globally unique across materials, tag with material key
+    for q in src:
+        q = dict(q)
+        q["material"] = mat["key"]
+        q["id"] = len(QUESTIONS) + 1
+        QUESTIONS.append(q)
+
+MATERIAL_POOLS: dict[str, list[str]] = {}
+for q in QUESTIONS:
+    MATERIAL_POOLS.setdefault(q["material"], [])
+    if q["pool"] not in MATERIAL_POOLS[q["material"]]:
+        MATERIAL_POOLS[q["material"]].append(q["pool"])
+for k in MATERIAL_POOLS:
+    MATERIAL_POOLS[k].sort()
 
 init_db()
 
@@ -166,14 +189,39 @@ def me(user: dict = Depends(current_user)):
 
 # ---------- questions ----------
 
-@app.get("/api/pools")
-def list_pools():
-    counts = {p: 0 for p in POOLS}
+@app.get("/api/materials")
+def list_materials():
+    counts: dict[str, int] = {}
     for q in QUESTIONS:
-        counts[q["pool"]] += 1
+        counts[q["material"]] = counts.get(q["material"], 0) + 1
     return {
-        "pools": [{"name": p, "count": counts[p]} for p in POOLS],
-        "total": len(QUESTIONS),
+        "materials": [
+            {
+                "key": m["key"],
+                "label": m["label"],
+                "count": counts.get(m["key"], 0),
+                "pools": MATERIAL_POOLS.get(m["key"], []),
+            }
+            for m in MATERIALS
+            if counts.get(m["key"], 0) > 0
+        ]
+    }
+
+
+@app.get("/api/pools")
+def list_pools(material: Optional[str] = None):
+    pool_set: list[str] = []
+    counts: dict[str, int] = {}
+    for q in QUESTIONS:
+        if material is not None and q["material"] != material:
+            continue
+        counts[q["pool"]] = counts.get(q["pool"], 0) + 1
+        if q["pool"] not in pool_set:
+            pool_set.append(q["pool"])
+    pool_set.sort()
+    return {
+        "pools": [{"name": p, "count": counts[p]} for p in pool_set],
+        "total": sum(counts.values()),
     }
 
 
@@ -182,8 +230,13 @@ def _strip(q: dict) -> dict:
 
 
 @app.get("/api/questions")
-def list_questions(pool: Optional[str] = None):
-    items = [_strip(q) for q in QUESTIONS if pool is None or q["pool"] == pool]
+def list_questions(pool: Optional[str] = None, material: Optional[str] = None):
+    items = [
+        _strip(q)
+        for q in QUESTIONS
+        if (pool is None or q["pool"] == pool)
+        and (material is None or q["material"] == material)
+    ]
     return {"questions": items, "count": len(items)}
 
 
@@ -285,8 +338,17 @@ def progress_summary(user: dict = Depends(current_user)):
 # ---------- mock exam ----------
 
 @app.post("/api/mock/start")
-def start_mock(count: int = MOCK_QUESTION_COUNT, pool: Optional[str] = None):
-    pool_qs = [q for q in QUESTIONS if pool is None or q["pool"] == pool]
+def start_mock(
+    count: int = MOCK_QUESTION_COUNT,
+    pool: Optional[str] = None,
+    material: Optional[str] = None,
+):
+    pool_qs = [
+        q
+        for q in QUESTIONS
+        if (pool is None or q["pool"] == pool)
+        and (material is None or q["material"] == material)
+    ]
     if len(pool_qs) < count:
         raise HTTPException(400, f"Only {len(pool_qs)} available")
     sampled = random.sample(pool_qs, count)
@@ -369,7 +431,11 @@ def mock_history_route(user: dict = Depends(current_user)):
 
 @app.get("/")
 def root():
-    return {"service": "CISA Exam Prep API", "questions": len(QUESTIONS), "pools": POOLS}
+    return {
+        "service": "CISA Exam Prep API",
+        "questions": len(QUESTIONS),
+        "materials": [m["key"] for m in MATERIALS if any(q["material"] == m["key"] for q in QUESTIONS)],
+    }
 
 
 @app.get("/healthz")

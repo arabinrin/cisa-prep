@@ -16,11 +16,12 @@ import {
   Clock,
   RotateCcw,
 } from 'lucide-react';
-import { api, AnswerReveal, Question } from '../api';
+import { api, AnswerReveal, Question, getMaterial } from '../api';
 
 export default function Study() {
   const { pool } = useParams();
   const poolArg = pool ? decodeURIComponent(pool) : undefined;
+  const materialArg = getMaterial() || undefined;
   const [questions, setQuestions] = useState<Question[]>([]);
   const [idx, setIdx] = useState(0);
   const [selected, setSelected] = useState<Record<number, string>>({});
@@ -45,8 +46,8 @@ export default function Study() {
     setResumeNotice(null);
 
     Promise.all([
-      api.questions(poolArg),
-      api.getProgress(poolArg).catch(() => null),
+      api.questions(poolArg, materialArg),
+      api.getProgress(materialArg, poolArg).catch(() => null),
     ])
       .then(async ([qr, prog]) => {
         setQuestions(qr.questions);
@@ -85,7 +86,7 @@ export default function Study() {
       const revealedMap: Record<string, boolean> = {};
       for (const id of Object.keys(revealed)) revealedMap[id] = true;
       api
-        .saveProgress(poolArg, {
+        .saveProgress(materialArg, poolArg, {
           last_index: idx,
           answers: selected as any,
           revealed: revealedMap,
@@ -96,7 +97,7 @@ export default function Study() {
         });
     }, 600);
     return () => clearTimeout(t);
-  }, [idx, selected, revealed, flagged, poolArg]);
+  }, [idx, selected, revealed, flagged, poolArg, materialArg]);
 
   // Performance tracking statistics
   const stats = useMemo(() => {

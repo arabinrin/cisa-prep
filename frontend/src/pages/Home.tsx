@@ -8,27 +8,60 @@ import {
   Layers,
   Award,
   CheckCircle2,
-  FileText
+  FileText,
+  Library,
 } from 'lucide-react';
-import { api, PoolInfo } from '../api';
+import { api, PoolInfo, MaterialInfo, getMaterial } from '../api';
 
 export default function Home() {
   const [pools, setPools] = useState<PoolInfo[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [material, setMaterialState] = useState<MaterialInfo | null>(null);
   const nav = useNavigate();
+  const materialKey = getMaterial() || undefined;
 
   useEffect(() => {
-    api.pools()
-      .then((r) => {
+    Promise.all([
+      api.pools(materialKey),
+      api.materials(),
+    ])
+      .then(([r, mr]) => {
         setPools(r.pools);
         setTotal(r.total);
+        setMaterialState(mr.materials.find((m) => m.key === materialKey) || null);
       })
       .finally(() => setLoading(false));
-  }, []);
+  }, [materialKey]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.75rem' }}>
+      {/* Active material bar */}
+      {material && (
+        <div
+          className="card"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.75rem',
+            padding: '0.85rem 1.1rem',
+            background: 'rgba(16, 185, 129, 0.08)',
+            borderColor: 'rgba(16, 185, 129, 0.35)',
+          }}
+        >
+          <Library size={18} color="#34d399" />
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: '0.78rem', color: '#94a3b8', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+              Studying
+            </div>
+            <div style={{ fontWeight: 700 }}>{material.label}</div>
+          </div>
+          <button onClick={() => nav('/materials')} style={{ padding: '0.4rem 0.9rem', fontSize: '0.85rem' }}>
+            Change material
+          </button>
+        </div>
+      )}
+
       {/* Hero Banner */}
       <div
         className="card"
