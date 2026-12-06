@@ -55,6 +55,41 @@ for k in MATERIAL_POOLS:
 init_db()
 
 
+def migrate_legacy_progress_keys():
+    """One-time: rows saved before the material split used bare pool names
+    like 'Exam Pool A' / '__ALL__'. Prefix them with 'dom/' so existing
+    users keep seeing their progress.
+    """
+    with engine.begin() as c:
+        rows = c.execute(
+            select(study_progress.c.user_id, study_progress.c.pool_key)
+        ).all()
+        for r in rows:
+            if "/" in r.pool_key:
+                continue
+            new_key = f"dom/{r.pool_key}"
+            # Only migrate if the new key isn't already taken (avoid PK conflict)
+            exists = c.execute(
+                select(study_progress.c.pool_key).where(
+                    (study_progress.c.user_id == r.user_id)
+                    & (study_progress.c.pool_key == new_key)
+                )
+            ).first()
+            if exists:
+                continue
+            c.execute(
+                update(study_progress)
+                .where(
+                    (study_progress.c.user_id == r.user_id)
+                    & (study_progress.c.pool_key == r.pool_key)
+                )
+                .values(pool_key=new_key)
+            )
+
+
+migrate_legacy_progress_keys()
+
+
 # ---------- helpers ----------
 
 def hash_password(password: str, salt: str) -> str:
