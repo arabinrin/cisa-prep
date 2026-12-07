@@ -1,5 +1,19 @@
+/**
+ * Home.tsx — the main dashboard.
+ *
+ * What the page shows (top to bottom):
+ *   1. Active-material banner (which bank the user is currently studying)
+ *   2. Hero banner with headline + two primary CTA buttons
+ *   3. Two mode-comparison cards (Mock Exam vs Study & Drill)
+ *   4. Grid of pool cards — click one to drill just that pool
+ *   5. CISA exam-strategy tip card
+ *
+ * Data fetched once on mount: the active material's pools + the full
+ * materials list (so we can display the active material's label).
+ */
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+// Icon imports — each name is a tiny React component that renders an SVG.
 import {
   Clock,
   BookOpen,
@@ -14,29 +28,58 @@ import {
 import { api, PoolInfo, MaterialInfo, getMaterial } from '../api';
 
 export default function Home() {
-  const [pools, setPools] = useState<PoolInfo[]>([]);
-  const [total, setTotal] = useState(0);
+  // ---- Local state ----
+  const [pools, setPools] = useState<PoolInfo[]>([]);       // Pools in the active material
+  const [total, setTotal] = useState(0);                     // Total question count for banner text
   const [loading, setLoading] = useState(true);
+  // Full details of the active material (label, pool list). `null` while loading
+  // or if the stored key doesn't match any returned material.
   const [material, setMaterialState] = useState<MaterialInfo | null>(null);
   const nav = useNavigate();
+  // Read material from localStorage. If missing, this page should never have
+  // rendered — RequireMaterial would have redirected. `|| undefined` so we pass
+  // undefined (not empty string or null) to the API call.
   const materialKey = getMaterial() || undefined;
 
+  // Mastered-set stats for the active material. `null` while loading.
+  const [mastered, setMasteredStats] = useState<{ mastered: number; remaining: number; total: number } | null>(null);
+  const [resetting, setResetting] = useState(false);
+
+  // Fetch pools, materials, and mastered summary in parallel.
   useEffect(() => {
     Promise.all([
       api.pools(materialKey),
       api.materials(),
+      api.masteredSummary(materialKey).catch(() => null),
     ])
-      .then(([r, mr]) => {
+      .then(([r, mr, ms]) => {
         setPools(r.pools);
         setTotal(r.total);
         setMaterialState(mr.materials.find((m) => m.key === materialKey) || null);
+        if (ms) setMasteredStats(ms);
       })
       .finally(() => setLoading(false));
   }, [materialKey]);
 
+  const doReset = async () => {
+    if (!confirm('Reset your mastered questions for this material? All correctly-answered questions will reappear in mocks and the study bank.')) return;
+    setResetting(true);
+    try {
+      await api.resetMastered(materialKey);
+      const ms = await api.masteredSummary(materialKey);
+      setMasteredStats(ms);
+    } finally {
+      setResetting(false);
+    }
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.75rem' }}>
-      {/* Active material bar */}
+      {/*
+        SECTION 1: Active material bar.
+        Only renders when `material` has loaded (short-circuit AND).
+        Shows the label and gives a shortcut to re-pick on the Materials page.
+      */}
       {material && (
         <div
           className="card"
@@ -62,6 +105,49 @@ export default function Home() {
         </div>
       )}
 
+      {/*
+        SECTION 1b: Mastered-questions bar — shows how many unanswered
+        questions remain and a Reset button to bring the mastered set back.
+      */}
+      {mastered && (
+        <div
+          className="card"
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            gap: '0.75rem',
+            padding: '0.75rem 1.1rem',
+            background: 'rgba(59, 130, 246, 0.06)',
+            borderColor: 'rgba(59, 130, 246, 0.25)',
+            fontSize: '0.9rem',
+          }}
+        >
+          <CheckCircle2 size={16} color="#60a5fa" />
+          <span>
+            Mastered <strong>{mastered.mastered}</strong> of <strong>{mastered.total}</strong>
+            {' · '}
+            <span style={{ color: mastered.remaining < 10 ? '#f87171' : '#cbd5e1' }}>
+              {mastered.remaining} unanswered remaining
+            </span>
+          </span>
+          <div style={{ flex: 1 }} />
+          <button
+            onClick={doReset}
+            disabled={resetting || mastered.mastered === 0}
+            style={{ padding: '0.35rem 0.8rem', fontSize: '0.82rem' }}
+            title="Clear your mastered set for this material"
+          >
+            {resetting ? 'Resetting…' : 'Reset mastered'}
+          </button>
+        </div>
+      )}
+
+      {/*
+        SECTION 2: Hero banner with headline + primary CTAs.
+        The `|| 633` fallback is just to avoid showing "0 questions" during
+        the brief loading moment.
+      */}
       {/* Hero Banner */}
       <div
         className="card"
@@ -136,6 +222,11 @@ export default function Home() {
         </div>
       </div>
 
+      {/*
+        SECTION 3: Two side-by-side cards comparing Mock vs Study mode.
+        CSS grid with `auto-fit` + `minmax(320px, 1fr)` auto-stacks the cards
+        vertically on narrow screens — a lightweight "responsive" layout.
+      */}
       {/* Mode Comparison Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '1.25rem' }}>
         <div
@@ -252,6 +343,11 @@ export default function Home() {
         </div>
       </div>
 
+      {/*
+        SECTION 4: Pool breakdown — one card per pool in the active material.
+        Each card links to /study/<pool-name>; the pool name goes through
+        `encodeURIComponent` because pool names contain spaces (e.g. "Exam Pool A").
+      */}
       {/* Pool Breakdown Section */}
       <div>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
@@ -307,6 +403,10 @@ export default function Home() {
         )}
       </div>
 
+      {/*
+        SECTION 5: Static exam-strategy tip card. Pure content, no state —
+        kept here to avoid proliferating tiny files.
+      */}
       {/* CISA Exam Strategy Tips */}
       <div
         className="card"

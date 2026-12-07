@@ -1,3 +1,15 @@
+/**
+ * Mock.tsx — the timed 100-question mock exam page.
+ *
+ * Unlike Study.tsx, there's NO per-question reveal and NO autosave — the
+ * exam either grades in full at the end or doesn't count. The server-side
+ * mock_history row is only written when the user submits and gets graded.
+ *
+ * Three screens in one component:
+ *   1. Pre-exam instructions (exam == null)
+ *   2. Active exam (timer running, question + navigator)
+ *   3. Overlays: Pause modal, Submit-confirm modal
+ */
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -16,35 +28,50 @@ import {
 } from 'lucide-react';
 import { api, MockExam, getMaterial } from '../api';
 
+/**
+ * Format a number of seconds as HH:MM:SS (e.g. 14400 → "04:00:00").
+ * `String(n).padStart(2, '0')` left-pads with zeros so "5" → "05".
+ */
 function formatTimer(totalSec: number) {
   const h = Math.floor(totalSec / 3600);
   const m = Math.floor((totalSec % 3600) / 60);
   const s = totalSec % 60;
+  // Template literal — same as `h + ':' + m + ...` but easier to read.
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 export default function Mock() {
+  // ---- State ----
+  // The exam object returned by /api/mock/start. null = we haven't started yet.
   const [exam, setExam] = useState<MockExam | null>(null);
-  const [idx, setIdx] = useState(0);
-  const [answers, setAnswers] = useState<Record<number, string>>({});
-  const [flagged, setFlagged] = useState<Record<number, boolean>>({});
-  const [remaining, setRemaining] = useState(0);
-  const [starting, setStarting] = useState(false);
-  const [paused, setPaused] = useState(false);
-  const [confirmSubmit, setConfirmSubmit] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const [idx, setIdx] = useState(0);                                 // Current question position
+  const [answers, setAnswers] = useState<Record<number, string>>({});// qid -> picked letter
+  const [flagged, setFlagged] = useState<Record<number, boolean>>({});// qid -> bookmarked
+  const [remaining, setRemaining] = useState(0);                     // Seconds left on timer
+  const [starting, setStarting] = useState(false);                   // Disable Start button during fetch
+  const [paused, setPaused] = useState(false);                       // Timer freeze
+  const [confirmSubmit, setConfirmSubmit] = useState(false);         // Show the "really submit?" modal
+  const [submitting, setSubmitting] = useState(false);               // Disable Submit button during grade
   const nav = useNavigate();
+  // Ref so the "already submitted" guard isn't a state value (avoids rerender).
+  // Also protects against the timer firing submitExam() at the same moment
+  // the user clicks the button.
   const submittedRef = useRef(false);
 
-  // Timer countdown
+  // ---- Timer countdown effect ----
+  // Fires a setInterval every 1s while the exam is active and not paused.
+  // The cleanup fn returns clearInterval so React tears it down when `exam`
+  // or `paused` changes (or on unmount) — otherwise old timers would stack.
   useEffect(() => {
     if (!exam || paused) return;
 
     const t = setInterval(() => {
+      // Functional updater so we always decrement the LATEST `remaining`
+      // instead of a stale closure from when the interval was created.
       setRemaining((r) => {
         if (r <= 1) {
           clearInterval(t);
-          submitExam(true);
+          submitExam(true);  // Auto-submit when time runs out (true = auto)
           return 0;
         }
         return r - 1;
@@ -53,35 +80,65 @@ export default function Mock() {
 
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
+    // We intentionally omit `submitExam` from deps — re-running this effect
+    // on every submitExam identity change would reset the interval.
   }, [exam, paused]);
 
+  /**
+   * Start a new mock: ask the backend for 100 random questions, then
+   * init the local state and kick off the timer.
+   *
+   * The backend may return fewer than 100 if the user has mastered most of
+   * the material; we honor whatever came back.
+   */
   async function startExam() {
     setStarting(true);
     try {
+      // Pass the user's chosen material so the sample stays in that bank.
       const e = await api.startMock(100, getMaterial() || undefined);
+      if (e.actual && e.requested && e.actual < e.requested) {
+        alert(
+          `Only ${e.actual} unanswered question${e.actual === 1 ? '' : 's'} left — this mock will have ${e.actual} instead of 100. ` +
+            `Reset your mastered set on the dashboard to replay all questions.`
+        );
+      }
       setExam(e);
       setIdx(0);
       setAnswers({});
       setFlagged({});
-      setRemaining(e.duration_seconds || 14400); // 240 mins default
+      // Default fallback (240 min) just in case the server omitted the field.
+      setRemaining(e.duration_seconds || 14400);
+    } catch (err: any) {
+      // Below the MOCK_MIN_COUNT floor the backend returns 400 with a detail.
+      alert(err?.message || 'Could not start mock exam.');
     } finally {
       setStarting(false);
     }
   }
 
+  /**
+   * Submit the exam to /api/mock/grade and hand off to the results page.
+   * `auto=true` means the timer ran out rather than the user clicking Submit.
+   * The resulting grade payload is stashed in sessionStorage so the results
+   * page can read it after navigation (routing doesn't carry arbitrary data).
+   */
   const submitExam = useCallback(
     async (auto = false) => {
+      // Guard against double-submits (timer + button race).
       if (submittedRef.current || !exam) return;
       submittedRef.current = true;
       setSubmitting(true);
       try {
         const r = await api.grade(answers);
+        // sessionStorage lives for the tab's lifetime — gone on close/refresh.
+        // Perfect for "hand off a blob to the next page without putting it in the URL".
         sessionStorage.setItem(
           'mockResult',
           JSON.stringify({
             grade: r,
             auto,
             timeSpent: exam.duration_seconds - remaining,
+            // Convert the flagged dict to a list of qids for compact display.
             flaggedIds: Object.keys(flagged).filter((k) => flagged[Number(k)]),
           })
         );
@@ -159,7 +216,8 @@ export default function Mock() {
     touchStartY.current = null;
   };
 
-  // Pre-exam instruction screen
+  // ---- Pre-exam instruction screen ----
+  // Shown until the user clicks "Start Mock Exam Now" (which fills `exam`).
   if (!exam) {
     return (
       <div style={{ maxWidth: '820px', margin: '0 auto' }}>
@@ -249,6 +307,7 @@ export default function Mock() {
     );
   }
 
+  // ---- Active-exam render: convenience locals ----
   const q = exam.questions[idx];
   const letters = Object.keys(q.options).sort();
   const picked = answers[q.id];
@@ -256,6 +315,11 @@ export default function Mock() {
   const answeredCount = Object.keys(answers).length;
   const unansweredCount = exam.questions.length - answeredCount;
 
+  // Timer color escalates as time runs out:
+  //   > 30 min:  normal
+  //   5-30 min:  yellow 'warn'
+  //   < 5 min:   red 'danger'
+  // Nested ternary — compact but readable because each branch is simple.
   const timerClass =
     remaining < 300
       ? 'timer danger'

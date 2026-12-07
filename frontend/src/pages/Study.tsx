@@ -1,3 +1,22 @@
+/**
+ * Study.tsx — the drill-mode page.
+ *
+ * Users work through questions one at a time, pick an answer, optionally reveal
+ * the correct answer + explanation, flag questions to revisit, and filter the
+ * question list by their performance (correct / missed / flagged / unanswered).
+ *
+ * Progress is autosaved to the backend ~600ms after any change so refreshing
+ * (or logging in on another device) picks up where you left off.
+ *
+ * State overview:
+ *   questions       — all questions in the current material + pool
+ *   idx             — the index in `filteredQuestions` currently shown
+ *   selected        — qid -> picked letter
+ *   revealed        — qid -> AnswerReveal (once fetched, we cache it)
+ *   flagged         — qid -> true  (bookmarked)
+ *   filterMode      — which subset is being shown
+ *   hydratedRef     — ref flag so we don't autosave DURING the initial load
+ */
 import { useEffect, useRef, useState, useMemo, useCallback } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import {
@@ -19,24 +38,51 @@ import {
 import { api, AnswerReveal, Question, getMaterial } from '../api';
 
 export default function Study() {
+  // `useParams` reads :pool from the URL (set by the Route path in App.tsx).
+  // When viewing /study (no pool), `pool` is undefined.
   const { pool } = useParams();
+  // Pool names in URLs are URL-encoded (spaces become %20). Decode back to
+  // the real name before passing to the API.
   const poolArg = pool ? decodeURIComponent(pool) : undefined;
+  // Read the user's chosen material from localStorage.
   const materialArg = getMaterial() || undefined;
+
+  // ---- Question-level state ----
   const [questions, setQuestions] = useState<Question[]>([]);
+  // `idx` is the currently-shown question's position in the FILTERED list.
   const [idx, setIdx] = useState(0);
+  // Record<K, V> = TypeScript shorthand for "object with K keys and V values".
+  // selected[qid] = "A" | "B" | "C" | "D"  → what the user picked.
   const [selected, setSelected] = useState<Record<number, string>>({});
+  // revealed[qid] = { answer, explanation } — once we've asked /reveal.
   const [revealed, setRevealed] = useState<Record<number, AnswerReveal>>({});
+  // flagged[qid] = true means bookmarked. Dict is cheaper than a Set for JSON
+  // persistence (JSON.stringify on a Set would lose data).
   const [flagged, setFlagged] = useState<Record<number, boolean>>({});
+
+  // Filter view mode — string union means TypeScript catches typos like 'answered'.
   const [filterMode, setFilterMode] = useState<
     'all' | 'correct' | 'missed' | 'flagged' | 'unanswered'
   >('all');
   const [showGrid, setShowGrid] = useState(true);
   const [loading, setLoading] = useState(true);
   const [resumeNotice, setResumeNotice] = useState<string | null>(null);
+
+  // useRef gives us a mutable "box" that persists across renders WITHOUT
+  // causing a re-render when .current changes. We use it as a boolean flag
+  // so the autosave effect can skip firing during the initial data hydration.
   const hydratedRef = useRef(false);
 
-  // Load questions + server-side progress together
+  // Set of qids the user has mastered. Hidden from the default view.
+  const [masteredSet, setMasteredSet] = useState<Set<number>>(new Set());
+  const [showMastered, setShowMastered] = useState(false);
+
+  // ---- Effect 1: Initial load ----
+  // Runs when poolArg changes (so navigating from /study/A to /study/B refetches).
+  // Loads the question set AND any saved progress in parallel, then hydrates
+  // all the pieces of state.
   useEffect(() => {
+    // Reset local state for a clean slate on each (re)load.
     hydratedRef.current = false;
     setIdx(0);
     setSelected({});
@@ -47,19 +93,36 @@ export default function Study() {
 
     Promise.all([
       api.questions(poolArg, materialArg),
+      // `.catch(() => null)` swallows errors from the progress fetch — if the
+      // user is new (no progress row yet) we want a null, not an exception
+      // that would reject the whole Promise.all.
       api.getProgress(materialArg, poolArg).catch(() => null),
+      api.masteredSummary(materialArg).catch(() => null),
     ])
-      .then(async ([qr, prog]) => {
+      .then(async ([qr, prog, ms]) => {
         setQuestions(qr.questions);
+        if (ms) setMasteredSet(new Set(ms.qids));
         if (prog) {
+          // JSON object keys are always strings. Our state uses number keys
+          // (qid). Convert "123" → 123 for each entry.
+          // Object.entries + Object.fromEntries is a nice pattern for
+          // transforming the keys/values of an object.
           const toNumKeys = (o: Record<string, any>) =>
             Object.fromEntries(Object.entries(o).map(([k, v]) => [Number(k), v]));
           setSelected(toNumKeys(prog.answers));
           setFlagged(toNumKeys(prog.flagged));
+
+          // Guard against a stored last_index pointing past the end of the
+          // (possibly shrunk) question list.
           const safeIdx = Math.min(prog.last_index, Math.max(0, qr.questions.length - 1));
           setIdx(safeIdx);
+
+          // For any question the user had revealed, re-fetch its answer so
+          // the UI can show the explanation immediately without another click.
           const revealedIds = Object.keys(prog.revealed || {}).map(Number);
           if (revealedIds.length) {
+            // Fetch all reveals in parallel. Individual failures become null
+            // (caught per-request) so one bad id doesn't nuke the batch.
             const fetched = await Promise.all(
               revealedIds.map((id) => api.reveal(id).catch(() => null))
             );
@@ -67,6 +130,8 @@ export default function Study() {
             for (const f of fetched) if (f) r[f.id] = f;
             setRevealed(r);
           }
+
+          // Show a friendly banner for 4 seconds when returning to in-progress work.
           if (prog.updated_at) {
             setResumeNotice(`Resumed where you left off — question ${safeIdx + 1}`);
             setTimeout(() => setResumeNotice(null), 4000);
@@ -75,14 +140,23 @@ export default function Study() {
       })
       .finally(() => {
         setLoading(false);
+        // Mark hydration complete so the autosave effect below is allowed to fire.
         hydratedRef.current = true;
       });
   }, [poolArg]);
 
-  // Debounced server-side autosave of progress
+  // ---- Effect 2: Debounced autosave ----
+  // Runs whenever any trackable state changes. Rather than hit the server on
+  // every keystroke, we wait 600ms of quiet, then send one save. If the user
+  // changes something within those 600ms, we cancel the pending save (via the
+  // cleanup return) and start a new 600ms timer.
   useEffect(() => {
+    // Skip while we're still loading initial state — we don't want to
+    // overwrite the server's data with empty local defaults.
     if (!hydratedRef.current) return;
     const t = setTimeout(() => {
+      // Flatten the revealed cache into a bool map — the server only needs
+      // to know WHICH ids were revealed, not the AnswerReveal objects.
       const revealedMap: Record<string, boolean> = {};
       for (const id of Object.keys(revealed)) revealedMap[id] = true;
       api
@@ -92,12 +166,23 @@ export default function Study() {
           revealed: revealedMap,
           flagged: flagged as any,
         })
+        // Network hiccup or stale token → nothing we can do from here;
+        // the next save attempt will succeed if conditions improve.
         .catch(() => {
           /* non-fatal */
         });
     }, 600);
+    // useEffect's returned function is the "cleanup" — React calls it before
+    // the next effect run OR when the component unmounts. Here it cancels
+    // the pending save so we don't send stale snapshots.
     return () => clearTimeout(t);
   }, [idx, selected, revealed, flagged, poolArg, materialArg]);
+
+  // ---- Derived values (useMemo) ----
+  // useMemo caches an expensive computation and only re-runs it when the
+  // listed dependencies change. Without it, this `stats` object would be
+  // rebuilt on every render — probably fine for 1300 questions, but useMemo
+  // is the correct pattern when computing derived data from state.
 
   // Performance tracking statistics
   const stats = useMemo(() => {
@@ -133,39 +218,62 @@ export default function Study() {
     };
   }, [questions, selected, revealed]);
 
-  // Filtered questions subset
+  // Filtered questions subset — what the filter pills ("Correct", "Missed",
+  // "Flagged", "Unanswered") actually show. All subsequent navigation (idx,
+  // next/prev) operates on this filtered array, not the full `questions`.
+  //
+  // First pass: hide mastered questions unless `showMastered` is toggled on.
+  // Mastered are those the user already answered correctly (in Study or Mock).
+  const visibleQuestions = useMemo(
+    () => (showMastered ? questions : questions.filter((q) => !masteredSet.has(q.id))),
+    [questions, masteredSet, showMastered]
+  );
+
   const filteredQuestions = useMemo(() => {
+    const base = visibleQuestions;
     if (filterMode === 'correct') {
-      return questions.filter((q) => {
+      return base.filter((q) => {
         const pick = selected[q.id];
         const rev = revealed[q.id];
         return pick && rev && pick === rev.answer;
       });
     }
     if (filterMode === 'missed') {
-      return questions.filter((q) => {
+      return base.filter((q) => {
         const pick = selected[q.id];
         const rev = revealed[q.id];
         return pick && rev && pick !== rev.answer;
       });
     }
     if (filterMode === 'flagged') {
-      return questions.filter((q) => flagged[q.id]);
+      return base.filter((q) => flagged[q.id]);
     }
     if (filterMode === 'unanswered') {
-      return questions.filter((q) => !selected[q.id]);
+      return base.filter((q) => !selected[q.id]);
     }
-    return questions;
-  }, [questions, filterMode, flagged, selected, revealed]);
+    return base;
+  }, [visibleQuestions, filterMode, flagged, selected, revealed]);
 
+  // Pick the current question from the filtered list; fall back to the first
+  // question overall if the filter is empty (defensive — the empty-state UI
+  // below will usually render instead of showing this question).
   const currentQ = filteredQuestions[idx] || questions[0];
 
+  // ---- Action handlers wrapped in useCallback ----
+  // useCallback caches a FUNCTION across renders (instead of re-creating it
+  // every time). Matters here because these functions are keyboard-handler
+  // deps — a new function each render would thrash the effect below.
+
   const toggleFlag = useCallback((id: number) => {
+    // Functional setter: `setFlagged(prev => newValue)` uses the latest value
+    // of `flagged` without needing it as a dep. The `{ ...prev, [id]: !prev[id] }`
+    // builds a new object (immutable update) with one key flipped.
     setFlagged((prev) => ({ ...prev, [id]: !prev[id] }));
   }, []);
 
   const choose = useCallback(
     (letter: string) => {
+      // Guard: don't let users change their answer after revealing.
       if (!currentQ || revealed[currentQ.id]) return;
       setSelected((prev) => ({ ...prev, [currentQ.id]: letter }));
     },
@@ -174,13 +282,14 @@ export default function Study() {
 
   const doReveal = useCallback(async () => {
     if (!currentQ || revealed[currentQ.id]) return;
+    // Fetch the answer+explanation separately (not sent with the question).
     const r = await api.reveal(currentQ.id);
     setRevealed((prev) => ({ ...prev, [currentQ.id]: r }));
   }, [currentQ, revealed]);
 
   const next = useCallback(() => {
     if (idx < filteredQuestions.length - 1) {
-      setIdx((i) => i + 1);
+      setIdx((i) => i + 1);  // Functional update to avoid stale `idx` closure
     }
   }, [idx, filteredQuestions.length]);
 
@@ -190,11 +299,15 @@ export default function Study() {
     }
   }, [idx]);
 
-  // Touch swipe handling for mobile phone interaction
+  // ---- Touch swipe navigation (mobile) ----
+  // Store the touch start position in refs (no re-render needed — we only
+  // need the values at the end of the gesture).
   const touchStartX = useRef<number | null>(null);
   const touchStartY = useRef<number | null>(null);
 
   const onTouchStart = (e: React.TouchEvent) => {
+    // e.touches[0] = the first finger. Doesn't handle multi-touch gestures
+    // (not needed here).
     touchStartX.current = e.touches[0].clientX;
     touchStartY.current = e.touches[0].clientY;
   };
@@ -204,21 +317,29 @@ export default function Study() {
     const deltaX = e.changedTouches[0].clientX - touchStartX.current;
     const deltaY = e.changedTouches[0].clientY - touchStartY.current;
 
-    // Trigger only if horizontal movement is dominant and > 50px
+    // Ignore tiny movements (< 50px) and gestures that are more vertical than
+    // horizontal (lets the user scroll the page without triggering navigation).
+    // The 1.3 multiplier adds a bit of hysteresis — the horizontal movement
+    // has to be CLEARLY horizontal, not just slightly more than vertical.
     if (Math.abs(deltaX) > 50 && Math.abs(deltaX) > Math.abs(deltaY) * 1.3) {
       if (deltaX < 0) {
-        next();
+        next();  // Swipe left → next question
       } else {
-        prev();
+        prev();  // Swipe right → previous
       }
     }
+    // Reset so the next gesture starts fresh.
     touchStartX.current = null;
     touchStartY.current = null;
   };
 
-  // Keyboard navigation
+  // ---- Keyboard shortcuts ----
+  // A/B/C/D to pick, 1-4 as alternatives, arrows to navigate, F to flag,
+  // Space/Enter to reveal. Pattern: attach a listener to `window` on mount,
+  // remove it on unmount (the cleanup return).
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      // Don't hijack typing when the user is focused in a text input somewhere.
       if (['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) return;
 
       const key = e.key.toUpperCase();
@@ -244,6 +365,9 @@ export default function Study() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [choose, next, prev, currentQ, selected, revealed, toggleFlag, doReveal]);
 
+  // ---- Early-return render branches ----
+  // React components can return different JSX for different states. These
+  // early returns keep the main render tree below focused on the normal case.
   if (loading) {
     return (
       <div className="card text-center" style={{ padding: '3rem' }}>
@@ -295,10 +419,15 @@ export default function Study() {
     );
   }
 
+  // ---- Convenience locals for the current question ----
+  // Short names keep the big JSX below readable.
   const q = currentQ;
+  // Options come in as a dict { A: "...", B: "..." }. Sort for stable display order.
   const letters = Object.keys(q.options).sort();
-  const reveal = revealed[q.id];
-  const picked = selected[q.id];
+  const reveal = revealed[q.id];               // May be undefined (not revealed yet)
+  const picked = selected[q.id];               // May be undefined (not answered yet)
+  // `!!` coerces anything to a boolean. Used so `isFlagged` is strictly bool,
+  // not "undefined" (cleaner for conditional className logic).
   const isFlagged = !!flagged[q.id];
   const isCorrect = reveal && picked === reveal.answer;
 
@@ -406,6 +535,21 @@ export default function Study() {
                 Unanswered ({questions.length - stats.answeredTotal})
               </button>
             </div>
+
+            {/* Show mastered toggle — mastered questions (previously correct)
+                are hidden by default so the user focuses on what's left. */}
+            {masteredSet.size > 0 && (
+              <button
+                onClick={() => {
+                  setShowMastered((v) => !v);
+                  setIdx(0);
+                }}
+                style={{ fontSize: '0.82rem', padding: '0.4rem 0.8rem' }}
+                title="Toggle visibility of questions you've already answered correctly"
+              >
+                {showMastered ? 'Hide mastered' : `Show mastered (${masteredSet.size})`}
+              </button>
+            )}
 
             {/* Bookmark button */}
             <button
